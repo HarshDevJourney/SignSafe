@@ -1,0 +1,53 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --paper: #ffffff;
+  --surface: #ffffff;
+  --ink: #0a0a0a;
+  --muted: #6f6f6f;
+  --line: #e6e5e2;
+  --seal: #0b6e5f;
+  --seal-soft: #e2f3ef;
+  --alarm: #b42318;
+  --alarm-soft: #fdeceb;
+}
+
+body {
+  font-family: Onest, sans-serif;
+  background: var(--paper);
+  color: var(--ink);
+}
+
+:focus-visible {
+  outline: 2px solid #b15f2c;
+  outline-offset: 2px;
+}
+
+@layer components {
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-full px-6 py-3 text-sm font-medium transition hover:scale-[1.03] disabled:cursor-not-allowed disabled:opacity-40;
+  }
+  .btn-primary {
+    @apply bg-ink text-paper hover:opacity-90;
+  }
+  .btn-secondary {
+    @apply border border-line bg-surface text-ink hover:border-ink;
+  }
+  .card {
+    @apply rounded-[2rem] border border-line bg-surface p-6;
+  }
+  .input {
+    @apply w-full rounded-[.875rem] border border-line bg-[#f1f0ee]/50 px-4 py-3 text-sm text-ink placeholder:text-muted;
+  }
+  .label {
+    @apply mb-1.5 block text-sm font-medium;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+  }
+}

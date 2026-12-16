@@ -1,0 +1,242 @@
+"""Facade: one simple entry point for the routers over five smaller services."""
+import base64
+import binascii
+import logging
+from datetime import timedelta
+from pathlib import Path
+
+from app.config import Settings
+from app.exceptions import (
+    InvalidSignatureError,
+    LinkExpiredError,
+    LinkInvalidError,
+    LinkUsedError,
+    NotFoundError,
+    OtpExpiredError,
+    OtpInvalidError,
+    OtpLockedError,
+    OtpRequiredError,
+    SigningFailedError,
+)
+from app.models import Document, Signature, SigningRequest, utcnow
+from app.repositories import (
+    DocumentRepository,
+    SignatureRepository,
+    SigningRequestRepository,
+)
+from app.schemas import AuditEventOut, AuditResponse, PublicCheckResponse, VerifyResponse
+from app.services.audit import AuditService, RequestContext
+from app.services.crypto import CryptoService, safe_equal, sha256_hex
+from app.services.images import image_type
+from app.services.otp import OtpService
+from app.services.pdf import PdfService
+from app.services.tokens import SessionService, TokenService
+
+log = logging.getLogger("signsafe.signing")
+
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+MAX_SIGNATURE_BYTES = 500_000
+DATA_URL_PREFIX = "data:image/png;base64,"
+
+
+class SigningService:
+    def __init__(
+        self,
+        documents: DocumentRepository,
+        requests: SigningRequestRepository,
+        signatures: SignatureRepository,
+        tokens: TokenService,
+        sessions: SessionService,
+        otp: OtpService,
+        audit: AuditService,
+        pdf: PdfService,
+        crypto: CryptoService,
+        settings: Settings,
+    ) -> None:
+        self.documents, self.requests, self.signatures = documents, requests, signatures
+        self.tokens, self.sessions, self.otp = tokens, sessions, otp
+        self.audit, self.pdf, self.crypto, self.settings = audit, pdf, crypto, settings
+
+    # ---- helpers -------------------------------------------------------
+    def _resolve(self, token: str) -> tuple[SigningRequest, Document]:
+        req = self.requests.get_by_token_hash(self.tokens.hash(token))
+        if req is None:
+            raise LinkInvalidError()
+        if req.is_used():
+            raise LinkUsedError()
+        if req.is_expired():
+            raise LinkExpiredError()
+        return req, req.document
+
+    @staticmethod
+    def _decode_signature(data_url: str) -> bytes:
+        if not data_url.startswith(DATA_URL_PREFIX):
+            raise InvalidSignatureError()
+        try:
+            png = base64.b64decode(data_url[len(DATA_URL_PREFIX):], validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise InvalidSignatureError() from exc
+        if not png.startswith(PNG_MAGIC) or len(png) > MAX_SIGNATURE_BYTES:
+            raise InvalidSignatureError()
+        return png
+
+    # ---- owner side ----------------------------------------------------
+    def create_document(self, data: bytes, filename: str, owner_email: str, signer_email: str, ctx: RequestContext):
+        safe_name = Path(filename or "document.pdf").name[:200] or "document.pdf"
+        data, safe_name = self.pdf.normalize_upload(data, safe_name)  # kept as uploaded
+        doc = self.documents.add(
+            Document(owner_email=owner_email, filename=safe_name, file_data=data, original_hash=sha256_hex(data))
+        )
+        token, token_hash = self.tokens.generate()
+        req = self.requests.add(
+            SigningRequest(
+                document_id=doc.id,
+                signer_email=signer_email,
+                token_hash=token_hash,
+                expires_at=utcnow() + timedelta(hours=self.settings.link_ttl_hours),
+            )
+        )
+        self.audit.record(
+            doc.id, "document_uploaded",
+            {"filename": safe_name, "original_hash": doc.original_hash, "signer_email": signer_email}, ctx,
+        )
+        self.documents.commit()
+        return doc, token, req
+
+    # ---- signer side ---------------------------------------------------
+    def open_link(self, token: str, ctx: RequestContext):
+        req, doc = self._resolve(token)
+        self.audit.record(doc.id, "link_opened", {}, ctx)
+        self.documents.commit()
+        return req, doc
+
+    def get_pdf(self, token: str) -> Document:
+        _, doc = self._resolve(token)
+        return doc
+
+    def request_otp(self, token: str, ctx: RequestContext) -> int:
+        req, doc = self._resolve(token)
+        self.otp.check_rate_limit(ctx.ip, "otp_request")
+        self.otp.issue(req.id, req.signer_email, doc.filename)
+        self.audit.record(doc.id, "otp_sent", {"signer_email": req.signer_email}, ctx)
+        self.documents.commit()
+        return self.otp.ttl
+
+    def verify_otp(self, token: str, code: str, ctx: RequestContext) -> str:
+        req, doc = self._resolve(token)
+        try:
+            self.otp.verify(req.id, code)
+        except (OtpInvalidError, OtpExpiredError, OtpLockedError) as exc:
+            self.audit.record(doc.id, "otp_failed", {"reason": exc.code}, ctx)
+            self.documents.commit()
+            raise
+        self.audit.record(doc.id, "otp_verified", {}, ctx)
+        self.documents.commit()
+        return self.sessions.issue(req.id)
+
+    def submit(self, token: str, session_token: str | None, signature_data_url: str, ctx: RequestContext) -> Document:
+        req, doc = self._resolve(token)
+        if not self.sessions.validate(session_token, req.id):
+            raise OtpRequiredError()
+        png = self._decode_signature(signature_data_url)
+
+        # Fail closed: any problem embedding/sealing rejects the action, changes nothing.
+        try:
+            signed_at = utcnow()
+            signed_bytes = self.pdf.embed_signature(
+                doc.file_data, png, req.signer_email, signed_at.strftime("%Y-%m-%d %H:%M UTC"),
+                f"{self.settings.frontend_url}/check/{doc.id}",
+            )
+            final_hash = sha256_hex(signed_bytes)
+            seal = self.crypto.seal(final_hash)
+        except Exception as exc:
+            log.exception("Signing failed for document %s", doc.id)
+            self.documents.session.rollback()
+            raise SigningFailedError() from exc
+
+        doc.mark_signed(signed_bytes, final_hash)
+        self.signatures.add(
+            Signature(
+                document_id=doc.id, signer_email=req.signer_email, signature_png=png,
+                final_hash=final_hash, server_seal=seal, signed_at=signed_at,
+            )
+        )
+        req.used_at = signed_at
+        self.audit.record(doc.id, "document_signed", {"final_hash": final_hash, "signer_email": req.signer_email}, ctx)
+        self.documents.commit()
+        return doc
+
+    # ---- reading -------------------------------------------------------
+    def get_audit(self, document_id: str) -> AuditResponse:
+        doc = self.documents.get(document_id)
+        if doc is None:
+            raise NotFoundError()
+        status = self.audit.verify_chain(doc.id)
+        events = [
+            AuditEventOut(
+                id=e.id, event_type=e.event_type, created_at=e.created_at, ip=e.ip,
+                event_hash=e.event_hash, short_hash=e.event_hash[:10],
+            )
+            for e in self.audit.repo.list_for_document(doc.id)
+        ]
+        return AuditResponse(
+            document_id=doc.id, filename=doc.filename, is_image=bool(image_type(doc.file_data)), status=doc.status,
+            chain_intact=status.intact, broken_at=status.broken_at, events=events,
+        )
+
+    def get_signed_document(self, document_id: str) -> Document:
+        doc = self.documents.get(document_id)
+        if doc is None or not doc.is_signed or doc.signed_data is None:
+            raise NotFoundError("No signed file exists for this document.")
+        return doc
+
+    def verify_pdf(self, data: bytes, ctx: RequestContext) -> VerifyResponse:
+        self.pdf.validate_for_verify(data)
+        file_hash = sha256_hex(data)
+        doc = self.documents.get_by_signed_hash(file_hash)
+        if doc is None:
+            return VerifyResponse(
+                valid=False, document_id=None, filename=None, signer_email=None,
+                file_hash_matches=False, seal_valid=None, audit_chain_intact=None,
+                message="No signed record matches this file. It was changed or was never signed here.",
+            )
+        sig = self.signatures.get_for_document(doc.id)
+        seal_ok = bool(
+            sig and safe_equal(sig.final_hash, file_hash) and self.crypto.verify_seal(sig.final_hash, sig.server_seal)
+        )
+        chain = self.audit.verify_chain(doc.id)
+        valid = seal_ok and chain.intact
+        self.audit.record(doc.id, "document_verified", {"result": "valid" if valid else "invalid"}, ctx)
+        self.documents.commit()
+        return VerifyResponse(
+            valid=valid, document_id=doc.id, filename=doc.filename,
+            signer_email=sig.signer_email if sig else None,
+            file_hash_matches=True, seal_valid=seal_ok, audit_chain_intact=chain.intact,
+            message="Every check passed." if valid else "The file matches, but a record check failed.",
+        )
+
+    def public_check(self, document_id: str) -> PublicCheckResponse:
+        """What the QR code opens. Read-only, reveals no email in full and writes no audit event."""
+        doc = self.documents.get(document_id)
+        if doc is None:
+            raise NotFoundError("We have no record of this document.")
+        chain = self.audit.verify_chain(doc.id)
+        sig = self.signatures.get_for_document(doc.id)
+        seal_ok = None
+        if sig:
+            seal_ok = bool(
+                doc.signed_hash
+                and safe_equal(sig.final_hash, doc.signed_hash)
+                and self.crypto.verify_seal(sig.final_hash, sig.server_seal)
+            )
+        return PublicCheckResponse(
+            document_id=doc.id, filename=doc.filename, signed=doc.is_signed,
+            signer_hint=self._mask_email(sig.signer_email) if sig else None,
+            signed_at=sig.signed_at if sig else None,
+            final_hash=doc.signed_hash, seal_valid=seal_ok, audit_chain_intact=chain.intact,
+        )
+
+    @staticmethod
+    def _mask_email(email: str) -> str:
+        local, _, domain = email.partition("@")
+        return f"{local[:1]}***@{domain}"
