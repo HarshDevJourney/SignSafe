@@ -24,6 +24,10 @@ class Settings(BaseSettings):
     session_secret: str = "change-me-in-dev"
 
     max_upload_mb: int = 10
+
+    # Storage: we keep a small snapshot, not the document. See README, "Storage".
+    signed_copy_days: int = 7  # how long the signed file stays downloadable. 0 keeps nothing.
+    snapshot_text: str = "plain"  # "plain" keeps the text (shows removed lines); "hashed" keeps keyed hashes only
     link_ttl_hours: int = 48
     otp_ttl_seconds: int = 300
     otp_max_attempts: int = 3

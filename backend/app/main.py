@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -7,17 +8,40 @@ from fastapi.responses import JSONResponse
 
 from app import models  # noqa: F401  (registers tables)
 from app.config import get_settings
-from app.db import Base, get_engine
+from app.db import Base, get_engine, open_session, upgrade_schema
 from app.exceptions import AppError
 from app.routers import documents, signing, verify
+from app.services.maintenance import run_maintenance
 
 log = logging.getLogger("signsafe")
+
+
+def _maintenance_once() -> None:
+    session = open_session()
+    try:
+        run_maintenance(session, get_settings())
+    except Exception:
+        session.rollback()
+        log.exception("Maintenance failed")
+    finally:
+        session.close()
+
+
+async def _maintenance_loop() -> None:
+    while True:
+        await asyncio.to_thread(_maintenance_once)
+        await asyncio.sleep(3600)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     Base.metadata.create_all(get_engine())
-    yield
+    upgrade_schema(get_engine())
+    task = asyncio.create_task(_maintenance_loop())  # expire old signed copies, upgrade old rows
+    try:
+        yield
+    finally:
+        task.cancel()
 
 
 def create_app() -> FastAPI:

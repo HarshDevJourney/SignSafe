@@ -26,6 +26,8 @@ export type AuditResponse = {
   filename: string;
   is_image: boolean;
   status: string;
+  download_available: boolean;
+  download_expires_at: string | null;
   chain_intact: boolean;
   broken_at: number | null;
   events: AuditEvent[];

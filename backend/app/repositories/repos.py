@@ -1,6 +1,8 @@
 from typing import Optional
 
-from sqlalchemy import func, select
+from datetime import datetime
+
+from sqlalchemy import func, select, update
 
 from app.models import AuditEvent, Document, Signature, SigningRequest
 from app.repositories.base import BaseRepository
@@ -10,6 +12,27 @@ class DocumentRepository(BaseRepository[Document]):
     @property
     def model(self) -> type[Document]:
         return Document
+
+    def signed_without_snapshot(self, limit: int = 100) -> list[Document]:
+        """Documents signed before snapshots existed. Maintenance upgrades them."""
+        stmt = select(Document).where(
+            Document.status == "signed", Document.snapshot.is_(None), Document.signed_data.is_not(None)
+        ).limit(limit)
+        return list(self.session.execute(stmt).scalars())
+
+    def drop_leftover_originals(self) -> int:
+        stmt = update(Document).where(
+            Document.status == "signed", Document.file_data.is_not(None), Document.snapshot.is_not(None)
+        ).values(file_data=None)
+        return self.session.execute(stmt).rowcount
+
+    def purge_expired_signed_copies(self, now: datetime) -> int:
+        stmt = update(Document).where(
+            Document.signed_data.is_not(None),
+            Document.signed_data_expires_at.is_not(None),
+            Document.signed_data_expires_at < now,
+        ).values(signed_data=None)
+        return self.session.execute(stmt).rowcount
 
     def get_by_signed_hash(self, signed_hash: str) -> Optional[Document]:
         stmt = select(Document).where(Document.signed_hash == signed_hash)

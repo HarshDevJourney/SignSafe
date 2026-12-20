@@ -62,3 +62,8 @@ class SigningFailedError(AppError):
 
 class NotFoundError(AppError):
     status_code, code, message = 404, "not_found", "Not found."
+
+
+class SignedCopyExpiredError(AppError):
+    status_code, code = 410, "signed_copy_expired"
+    message = "The download copy has expired. The file can still be verified."

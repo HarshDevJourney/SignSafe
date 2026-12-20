@@ -39,6 +39,8 @@ services:
       CORS_ORIGINS: ${FRONTEND_URL:-http://localhost:3000}
       KEY_PATH: /data/keys/ed25519.pem
       SESSION_SECRET: ${SESSION_SECRET:-change-me-in-dev}
+      SIGNED_COPY_DAYS: ${SIGNED_COPY_DAYS:-7}
+      SNAPSHOT_TEXT: ${SNAPSHOT_TEXT:-plain}
     volumes:
       - signing_keys:/data/keys
     ports:

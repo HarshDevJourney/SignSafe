@@ -16,6 +16,7 @@ from app.exceptions import (
     LinkInvalidError,
     LinkUsedError,
     NotFoundError,
+    SignedCopyExpiredError,
     OtpExpiredError,
     OtpInvalidError,
     OtpLockedError,
@@ -31,6 +32,7 @@ from app.repositories import (
 from app.schemas import AuditEventOut, AuditResponse, DiffReport, PublicCheckResponse, VerifyResponse
 from app.services.audit import AuditService, RequestContext
 from app.services.diff import build_diff, change_score
+from app.services.snapshot import build_snapshot, load_snapshot, snapshot_secret
 from app.services.crypto import CryptoService, safe_equal, sha256_hex
 from app.services.images import image_type
 from app.services.otp import OtpService
@@ -66,6 +68,10 @@ class SigningService:
         self.audit, self.pdf, self.crypto, self.settings = audit, pdf, crypto, settings
 
     # ---- helpers -------------------------------------------------------
+    @property
+    def _secret(self) -> bytes:
+        return snapshot_secret(self.settings.session_secret)
+
     def _resolve(self, token: str) -> tuple[SigningRequest, Document]:
         req = self.requests.get_by_token_hash(self.tokens.hash(token))
         if req is None:
@@ -93,7 +99,10 @@ class SigningService:
         safe_name = Path(filename or "document.pdf").name[:200] or "document.pdf"
         data, safe_name = self.pdf.normalize_upload(data, safe_name)  # kept as uploaded
         doc = self.documents.add(
-            Document(owner_email=owner_email, filename=safe_name, file_data=data, original_hash=sha256_hex(data))
+            Document(
+                owner_email=owner_email, filename=safe_name, file_data=data, original_hash=sha256_hex(data),
+                kind="image" if image_type(data) else "pdf",
+            )
         )
         token, token_hash = self.tokens.generate()
         req = self.requests.add(
@@ -157,12 +166,15 @@ class SigningService:
             )
             final_hash = sha256_hex(signed_bytes)
             seal = self.crypto.seal(final_hash)
+            snapshot = build_snapshot(signed_bytes, self._secret, self.settings.snapshot_text)
         except Exception as exc:
             log.exception("Signing failed for document %s", doc.id)
             self.documents.session.rollback()
             raise SigningFailedError() from exc
 
-        doc.mark_signed(signed_bytes, final_hash)
+        days = self.settings.signed_copy_days
+        keep_until = signed_at + timedelta(days=days) if days > 0 else None
+        doc.mark_signed(signed_bytes, final_hash, snapshot, keep_until)
         self.signatures.add(
             Signature(
                 document_id=doc.id, signer_email=req.signer_email, signature_png=png,
@@ -188,14 +200,17 @@ class SigningService:
             for e in self.audit.repo.list_for_document(doc.id)
         ]
         return AuditResponse(
-            document_id=doc.id, filename=doc.filename, is_image=bool(image_type(doc.file_data)), status=doc.status,
+            document_id=doc.id, filename=doc.filename, is_image=doc.kind == "image", status=doc.status,
+            download_available=doc.can_download, download_expires_at=doc.signed_data_expires_at,
             chain_intact=status.intact, broken_at=status.broken_at, events=events,
         )
 
     def get_signed_document(self, document_id: str) -> Document:
         doc = self.documents.get(document_id)
-        if doc is None or not doc.is_signed or doc.signed_data is None:
+        if doc is None or not doc.is_signed:
             raise NotFoundError("No signed file exists for this document.")
+        if doc.signed_data is None:
+            raise SignedCopyExpiredError()
         return doc
 
     def verify_pdf(self, data: bytes, ctx: RequestContext) -> VerifyResponse:
@@ -240,7 +255,7 @@ class SigningService:
                 return
             for sig in self.signatures.find_by_prefix(head[:256]) if head else []:
                 doc = self.documents.get(sig.document_id)
-                if sig.signature_png.startswith(head) and doc and doc.is_signed and doc.signed_data is not None:
+                if sig.signature_png.startswith(head) and doc and doc.is_signed and bool(doc.snapshot):
                     found.setdefault(doc.id, doc)
 
         if data.startswith(b"%PDF-"):
@@ -252,7 +267,7 @@ class SigningService:
                     for page in reader.pages[-3:]:
                         for doc_id in CHECK_URL.findall(page.extract_text() or ""):
                             doc = self.documents.get(doc_id)
-                            if doc and doc.is_signed and doc.signed_data is not None:
+                            if doc and doc.is_signed and bool(doc.snapshot):
                                 found.setdefault(doc.id, doc)
             except Exception:
                 pass
@@ -265,7 +280,7 @@ class SigningService:
         """Best matching sealed original and the diff against it, or None if there is none."""
         best: tuple[int, Document, DiffReport] | None = None
         for doc in self._candidate_originals(data):
-            report = build_diff(doc.signed_data, data)
+            report = build_diff(load_snapshot(doc.snapshot), data, self._secret)
             score = change_score(report)
             if best is None or score < best[0]:
                 best = (score, doc, report)

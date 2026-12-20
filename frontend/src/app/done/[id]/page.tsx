@@ -34,13 +34,28 @@ export default function DonePage() {
             {audit.is_image ? "It keeps its name and format, with no QR code or extra page." : "It keeps its name, and a last page holds a QR code anyone can scan to check it."}
           </p>
         </div>
-        <div className="flex gap-3">
-          <a href={api.downloadUrl(id)} className="btn btn-primary">
-            <Download className="h-4 w-4" aria-hidden /> Download {audit.is_image ? "image" : "PDF"}
-          </a>
-          <Link href={`/check/${id}`} className="btn btn-secondary">Public check page</Link>
+        <div className="flex flex-col gap-2">
+          <div className="flex gap-3">
+            {audit.download_available && (
+              <a href={api.downloadUrl(id)} className="btn btn-primary">
+                <Download className="h-4 w-4" aria-hidden /> Download {audit.is_image ? "image" : "PDF"}
+              </a>
+            )}
+            <Link href={`/check/${id}`} className="btn btn-secondary">Public check page</Link>
+          </div>
+          {audit.download_available && audit.download_expires_at && (
+            <p className="text-xs text-muted">
+              Save it now. This download is removed on {new Date(audit.download_expires_at).toLocaleDateString()}.
+            </p>
+          )}
         </div>
       </div>
+      {!audit.download_available && (
+        <p className="rounded-xl border border-line bg-surface px-4 py-3 text-sm text-muted">
+          We no longer keep a copy of the signed file. A copy you saved can still be checked on the Verify page, and any
+          change to it will be shown.
+        </p>
+      )}
       <AuditTimeline audit={audit} />
     </div>
   );

@@ -146,6 +146,25 @@ flowchart TD
 
 ---
 
+## Storage
+
+SignSafe does not keep your document. Everything is in Postgres, with no object storage.
+
+| What | Kept | Size |
+|---|---|---|
+| Original upload | Until it is signed, then deleted | 0 after signing |
+| Signed file | `SIGNED_COPY_DAYS` days (default 7), so it can be downloaded | temporary |
+| Hashes, seal, signature image, audit events | Forever | about 5 KB |
+| Snapshot (text, or a thumbnail for images) | Forever | about 1 to 20 KB |
+
+The snapshot is what powers "what changed". For a PDF it holds each page's text and one hash of what the page draws.
+For an image it holds a 96-pixel grayscale thumbnail. Its size follows the amount of text, not the size of the file.
+For 100,000 documents of 1 MB each this is roughly 1 to 2 GB, against about 200 GB if both files were kept.
+
+Set `SNAPSHOT_TEXT=hashed` to keep no text at all: the snapshot then holds keyed hashes of each line, so SignSafe can
+still say which lines were added and how many were removed, but it cannot show the removed text.
+A background job (hourly, and at startup) deletes expired signed copies and upgrades documents signed on older versions.
+
 ## Architecture
 
 ```mermaid

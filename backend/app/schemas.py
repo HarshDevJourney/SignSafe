@@ -54,6 +54,8 @@ class AuditResponse(BaseModel):
     filename: str
     is_image: bool
     status: str
+    download_available: bool = False
+    download_expires_at: Optional[datetime] = None
     chain_intact: bool
     broken_at: Optional[int]
     events: list[AuditEventOut]

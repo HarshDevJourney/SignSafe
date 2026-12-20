@@ -34,8 +34,14 @@ class Document(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     owner_email: Mapped[str] = mapped_column(String(320))
     filename: Mapped[str] = mapped_column(String(255))
-    file_data: Mapped[bytes] = mapped_column(LargeBinary)
+    kind: Mapped[str] = mapped_column(String(8), default="pdf")  # "pdf" or "image"
+    # The upload, only while waiting to be signed. Deleted the moment the document is signed.
+    file_data: Mapped[Optional[bytes]] = mapped_column(LargeBinary, nullable=True)
+    # Temporary signed copy so people can download it. Cleared after `signed_copy_days`.
     signed_data: Mapped[Optional[bytes]] = mapped_column(LargeBinary, nullable=True)
+    signed_data_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Small compressed fingerprint of the signed file (kept forever). Powers "what changed".
+    snapshot: Mapped[Optional[bytes]] = mapped_column(LargeBinary, nullable=True)
     original_hash: Mapped[str] = mapped_column(String(64))
     signed_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     status: Mapped[str] = mapped_column(String(16), default="pending")
@@ -55,10 +61,20 @@ class Document(Base):
     def is_signed(self) -> bool:
         return self.status == "signed"
 
-    def mark_signed(self, signed_bytes: bytes, signed_hash: str) -> None:
-        self.signed_data = signed_bytes
+    def mark_signed(
+        self, signed_bytes: bytes, signed_hash: str, snapshot: bytes, keep_until: Optional[datetime]
+    ) -> None:
+        """Seal the document. The original upload is dropped; only the snapshot is kept for good."""
         self.signed_hash = signed_hash
+        self.snapshot = snapshot
+        self.file_data = None
+        self.signed_data = signed_bytes if keep_until else None
+        self.signed_data_expires_at = keep_until
         self.status = "signed"
+
+    @property
+    def can_download(self) -> bool:
+        return self.signed_data is not None
 
 
 class SigningRequest(Base):
