@@ -4,7 +4,7 @@
 
 <br>
 
-**Upload a PDF or an image, sign it with an emailed one-time code, and let anyone check later whether a single byte was changed.**
+**Upload a PDF or image, sign it with an emailed one-time code, and let anyone check later if it was changed, and exactly what changed.**
 
 <br>
 
@@ -16,25 +16,39 @@
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL_16-4169E1?style=flat-square&logo=postgresql&logoColor=white)
 ![Redis](https://img.shields.io/badge/Redis_7-DC382D?style=flat-square&logo=redis&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker_Compose-2496ED?style=flat-square&logo=docker&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-pytest-0A9EDC?style=flat-square&logo=pytest&logoColor=white)
+![Tests](https://img.shields.io/badge/tests-32_passing-0A9EDC?style=flat-square&logo=pytest&logoColor=white)
 
 </div>
 
 ---
 
-## Why SignSafe
+## What is SignSafe?
 
-Signing a document is the easy part. The hard part is proving, weeks later and on someone else's computer, that the file is still exactly what was signed.
+Signing a document is easy. Proving **weeks later, on someone else's computer**, that the file is still exactly what was signed is the hard part. SignSafe does that.
 
-SignSafe does three things:
+```mermaid
+flowchart LR
+    A["1. Sender<br/>uploads a file"] --> B["2. Signer proves<br/>their email<br/>with a code"]
+    B --> C["3. Signer<br/>draws a<br/>signature"]
+    C --> D["4. Server<br/>seals the file"]
+    D --> E["5. Anyone can<br/>check it later"]
+```
 
-| | |
+When someone checks a file, SignSafe answers two questions:
+
+| Question | Answer |
 |---|---|
-| **Sign** | A sender uploads a PDF or image. The signer proves they own the email with a 6-digit code, then draws or types a signature. |
-| **Seal** | The server fingerprints the signed file (SHA-256), signs that fingerprint with an Ed25519 key, and records every step in a hash-chained audit trail. |
-| **Verify** | Anyone can drop a file on the Verify page, or scan the QR code on the signed PDF, and see **Valid** or **Tampered** with the reason for each check. |
+| **Was it changed?** | **Valid** or **Tampered**, with the reason |
+| **What was changed?** | Red and green lines for PDFs. Red boxes for images. |
 
-> It started as an idea inspired by e-signature products: what if the same trust you get from signing an ID could apply to any PDF or image?
+**Four words used below**
+
+| Word | Meaning |
+|---|---|
+| **Hash** | A short fingerprint of a file. Change one byte and the fingerprint changes completely. |
+| **Seal** | The server signs the fingerprint with a secret key (Ed25519). Nobody else can fake it. |
+| **Snapshot** | A tiny summary of the signed file (its text, or a small thumbnail), used to show what changed. |
+| **Audit trail** | A list of everything that happened to a document. Each entry is locked to the one before it. |
 
 ---
 
@@ -42,153 +56,247 @@ SignSafe does three things:
 
 **[Watch the demo videos on Google Drive](https://drive.google.com/drive/folders/1WTpw1wUb4by-TKDgiHhd_4LXbk31_3jF)**
 
-The recorded walkthrough follows this path:
-
 1. Upload a document and create the signing link
 2. Open the link, request the code, read it in the Mailpit inbox
 3. Draw a signature and sign
-4. Show the audit trail with the **Chain intact** badge
+4. Open the audit trail and see the **Chain intact** badge
 5. Verify the downloaded file: **Valid**
-6. Change one byte, verify again: **Tampered**
+6. Change the file and verify again: **Tampered**, with the changes shown
 
 ---
 
 ## Features
 
-- **Email OTP identity check.** 6-digit code, hashed in Redis, expires in 5 minutes, three wrong guesses lock the request for 15 minutes, and requests are rate limited per IP.
-- **Single-use signing links.** A 256-bit random token. Only its hash is stored, so a leaked database cannot be used to sign anything. Links expire after 48 hours.
-- **PDFs and images.** PNG, JPEG and WEBP stay in their own format with the same filename. PDFs get an extra last page with a QR code.
-- **Invisible signature.** Nothing is drawn over the original pages. The signature, signer and time are stored inside the file's hidden metadata, so the download looks identical to the upload.
-- **Tamper-evident audit trail.** Every event is chained to the previous one by hash. Editing any row breaks the chain and the API tells you which event.
-- **Ed25519 server seal.** The final file hash is signed with a key that never leaves the server's Docker volume.
-- **See exactly what changed.** When a tampered file still carries its hidden signature (or the QR page), Verify finds the sealed original and shows a git-style diff: removed lines in red, added lines in green, the changed words highlighted, page by page. Edited images get the changed areas boxed in red.
-- **Public check page.** `/check/<id>` shows whether the record is intact. Your copy of the file is hashed in the browser and compared, so nothing is uploaded.
-- **Fails closed.** Any error while stamping or sealing rolls back and returns a generic message, never a stack trace and never a half-signed file.
-- **One command to run.** The whole stack is Dockerized, with a local email inbox so no real email account is needed.
+- **Email code check.** 6-digit code, valid for 5 minutes. Three wrong guesses lock it for 15 minutes.
+- **One-time signing links.** Work once, expire after 48 hours. Only the link's hash is stored.
+- **PDFs and images.** PNG, JPEG and WEBP keep their format. PDFs get one extra last page with a QR code.
+- **Invisible signature.** Nothing is drawn over your pages. The signature is hidden inside the file.
+- **Tamper detection.** Any change to the file is caught.
+- **See what changed.** Red and green lines for PDFs, red boxes for images.
+- **Tamper-proof history.** Editing a past event breaks the chain.
+- **Tiny storage.** The original is deleted after signing. Only a small summary is kept. See [Storage](#-storage).
+- **Public check page.** `/check/<id>` shows if a record is intact. Your file is hashed in your browser, so nothing is uploaded.
+- **One command to run.** Everything runs in Docker, with a local inbox for emails.
 
 ---
 
 ## How it works
 
-### The signing flow
+### 1. Signing
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor S as Sender
     actor G as Signer
-    participant W as Web (Next.js)
-    participant A as API (FastAPI)
-    participant R as Redis
-    participant D as PostgreSQL
-    participant M as Mailpit
+    participant A as API
+    participant D as Postgres
+    participant M as Email inbox
 
-    S->>W: Upload file and signer email
-    W->>A: POST /api/documents
-    A->>D: Store file, SHA-256, link hash
-    A->>D: Audit event: document_uploaded
+    S->>A: Upload file and signer email
+    A->>D: Save the file (temporary) and its hash
     A-->>S: One-time signing link
 
-    G->>W: Open link
-    W->>A: GET /api/sign/{token}
-    A->>D: Audit event: link_opened
+    G->>A: Open link and ask for a code
+    A->>M: Email a 6-digit code
+    G->>A: Enter the code
+    G->>A: Draw the signature and sign
 
-    G->>W: Send code
-    A->>R: Store HMAC of 6-digit code (5 min)
-    A->>M: Email the code
-    G->>W: Enter code
-    A->>R: Check code, count attempts
-    A-->>G: Session token (15 min)
-
-    G->>W: Draw signature and sign
-    W->>A: POST /api/sign/{token}/submit
-    Note over A: Embed signature, add QR page,<br/>hash the file, seal with Ed25519
-    A->>D: Signed hash, seal, audit event: document_signed
-    A-->>G: Signed file, same name as the original
+    Note over A: Hide the signature in the file<br/>Add a QR page (PDF only)<br/>Hash it and seal it<br/>Build the snapshot
+    A->>D: Save hashes, seal and snapshot
+    A->>D: Delete the original upload
+    A-->>G: Signed file (download for 7 days)
 ```
 
-### The audit chain
-
-Every event stores the hash of the one before it. Change any past row and every hash after it stops matching.
-
-```mermaid
-flowchart LR
-    G([GENESIS]) --> E1["<b>document_uploaded</b><br/>prev: GENESIS<br/>hash: a1f3"]
-    E1 --> E2["<b>link_opened</b><br/>prev: a1f3<br/>hash: 7c2e"]
-    E2 --> E3["<b>otp_verified</b><br/>prev: 7c2e<br/>hash: e90b"]
-    E3 --> E4["<b>document_signed</b><br/>prev: e90b<br/>hash: 4d18"]
-```
-
-```text
-event_hash = SHA256( prev_hash | event_type | payload | timestamp )
-```
-
-### What "Valid" actually means
-
-Verification runs three separate checks and reports each one, so you can see *why* a file failed.
+### 2. Checking a file
 
 ```mermaid
 flowchart TD
-    F[/"File to check"/] --> H["Compute SHA-256"]
+    F[/"File to check"/] --> H["Compute its hash"]
     H --> Q1{"Matches a signed<br/>document on record?"}
-    Q1 -- no --> T["Tampered"]
-    Q1 -- yes --> Q2{"Ed25519 seal<br/>valid?"}
-    Q2 -- no --> T
-    Q2 -- yes --> Q3{"Audit chain<br/>intact?"}
-    Q3 -- no --> T
-    Q3 -- yes --> V["Valid"]
+    Q1 -- yes --> Q2{"Seal valid and<br/>history intact?"}
+    Q2 -- yes --> V["Valid"]
+    Q2 -- no --> T["Tampered"]
+    Q1 -- no --> L["Find the source document<br/>(hidden signature<br/>or QR page ID)"]
+    L --> Q4{"Found it?"}
+    Q4 -- yes --> D["Tampered<br/>and show what changed"]
+    Q4 -- no --> N["Tampered<br/>no matching record"]
 
     classDef ok fill:#e6f7ef,stroke:#3fb27f,color:#14573a
     classDef bad fill:#fdecec,stroke:#ef5b5b,color:#7a1f1f
     class V ok
-    class T bad
+    class T,D,N bad
+```
+
+### 3. Showing what changed
+
+The checked file is compared with the snapshot saved at signing time.
+
+```mermaid
+flowchart LR
+    S[("Snapshot<br/>saved at signing")] --> C{"Compare"}
+    U[/"File being checked"/] --> C
+    C -->|PDF| P["Line by line<br/>red and green"]
+    C -->|Image| I["Small grid<br/>red boxes on changed areas"]
+```
+
+Example of a tampered contract:
+
+```diff
+  Service agreement
+- Total fee: $4,000
++ Total fee: $40,000
+- Payment due: within 30 days
++ Payment due: within 3 days
++ The signer waives all rights to dispute.
+```
+
+Inside a changed line, the exact words that changed are highlighted too (`4,000` becomes `40,000`).
+
+### 4. The audit trail
+
+Each event stores the hash of the one before it. Change any old event and every hash after it stops matching.
+
+```mermaid
+flowchart LR
+    G([START]) --> E1["document_uploaded"]
+    E1 --> E2["link_opened"]
+    E2 --> E3["otp_verified"]
+    E3 --> E4["document_signed"]
+    E4 --> E5["tamper_detected<br/>(only if someone checks<br/>an altered copy)"]
 ```
 
 ---
 
-## Storage
+## 💾 Storage
 
-SignSafe does not keep your document. Everything is in Postgres, with no object storage.
+**SignSafe does not keep your documents.** The original is deleted the moment signing finishes. The signed copy is deleted after 7 days. Only a small snapshot stays. Everything lives in Postgres, so there is no S3 or object storage to pay for.
 
-| What | Kept | Size |
+### How we keep storage small
+
+```mermaid
+flowchart LR
+    U[/"Upload<br/>~1 MB"/] --> S{"Signing"}
+    S --> X["Original<br/>DELETED<br/>right away"]
+    S --> F["Signed file<br/>kept 7 days<br/>~1 MB"]
+    S --> K["Kept forever<br/>~20 KB<br/>hashes, seal, signature,<br/>audit trail, snapshot"]
+
+    classDef gone fill:#fdecec,stroke:#ef5b5b,color:#7a1f1f
+    classDef temp fill:#fff4e0,stroke:#e0a030,color:#6b4500
+    classDef keep fill:#e6f7ef,stroke:#3fb27f,color:#14573a
+    class X gone
+    class F temp
+    class K keep
+```
+
+Four tricks do the work:
+
+| # | Trick | Saves |
 |---|---|---|
-| Original upload | Until it is signed, then deleted | 0 after signing |
-| Signed file | `SIGNED_COPY_DAYS` days (default 7), so it can be downloaded | temporary |
-| Hashes, seal, signature image, audit events | Forever | about 5 KB |
-| Snapshot (text, or a thumbnail for images) | Forever | about 1 to 20 KB |
+| 1 | **Delete the original after signing.** Nothing needs it later. | 1 MB per document |
+| 2 | **Delete the signed copy after 7 days** (`SIGNED_COPY_DAYS`). Any copy the user saved still verifies. | 1 MB per document, after a week |
+| 3 | **Keep a snapshot, not the file.** Text for PDFs, a tiny thumbnail for images. | File size no longer matters |
+| 4 | **Keep hashes, not content.** A hash is 32 bytes, however big the file is. | Proof without storing the file |
 
-The snapshot is what powers "what changed". For a PDF it holds each page's text and one hash of what the page draws.
-For an image it holds a 96-pixel grayscale thumbnail. Its size follows the amount of text, not the size of the file.
-For 100,000 documents of 1 MB each this is roughly 1 to 2 GB, against about 200 GB if both files were kept.
+### What the snapshot holds
 
-Set `SNAPSHOT_TEXT=hashed` to keep no text at all: the snapshot then holds keyed hashes of each line, so SignSafe can
-still say which lines were added and how many were removed, but it cannot show the removed text.
-A background job (hourly, and at startup) deletes expired signed copies and upgrades documents signed on older versions.
+| File type | Snapshot | Why it is small |
+|---|---|---|
+| **PDF** | Text of each page, plus one hash of what each page draws | Text is tiny once compressed |
+| **Image** | A 96-pixel-wide grayscale thumbnail | A 10 MB photo and a 100 KB photo give the same small thumbnail |
+
+The snapshot grows with the **amount of text**, not with the **size of the file**.
+
+### What is kept, and for how long
+
+| What | How long | Size |
+|---|---|---|
+| Original upload | Until signed, then deleted | 0 |
+| Signed file | 7 days, then deleted | ~1 MB, temporary |
+| Hashes, seal, signature image, audit trail | Forever | a few KB |
+| Snapshot | Forever | 1 to 20 KB |
+
+### The maths
+
+**Example: 50,000 users, each signs 2 documents of 1 MB.**
+
+```text
+Total documents
+  50,000 users x 2 documents = 100,000 documents
+
+
+A) Keeping both files (the usual way)
+  per document   = 1 MB original + 1 MB signed = 2 MB
+  100,000 x 2 MB = 200,000 MB
+                 = about 200 GB
+
+
+B) SignSafe
+  Kept forever:
+    per document   = about 20 KB
+    100,000 x 20 KB = 2,000,000 KB
+                    = about 2 GB
+
+  Kept 7 days (signed copies):
+    signings per day = 100,000 / 365      = about 274
+    copies alive     = 274 x 7 days       = about 1,918
+    space            = 1,918 x 1 MB       = about 2 GB
+
+  Total at any time = 2 GB + 2 GB = about 4 GB
+
+
+Result
+  200 GB  ->  4 GB     (about 50 times smaller)
+```
+
+| Setup | Storage for 100,000 documents | Smaller by |
+|---|---|---|
+| Keep original + signed file | ~200 GB | 1x |
+| **SignSafe (default, 7-day copy)** | **~4 GB** | **~50x** |
+| **SignSafe (`SIGNED_COPY_DAYS=0`)** | **~2 GB** | **~100x** |
+
+Notes:
+- **20 KB** is a round figure. Tests measured 11 to 20 KB per document. A 10-page contract was about 6 KB. A very long text document costs more. An image costs less.
+- The 7-day part depends on how many people sign in the same week. If all 100,000 signed in one week, it would briefly reach 100 GB, then drop back.
+- The forever part grows linearly: **every 1 million documents adds about 20 GB.**
+
+### Keep no text at all
+
+Set `SNAPSHOT_TEXT=hashed`. The snapshot then stores only secret-keyed hashes of each line.
+
+| Mode | Added lines | Removed lines |
+|---|---|---|
+| `plain` (default) | Shown in green | Shown in red, with their text |
+| `hashed` | Shown in green | Counted, but text not shown ("Removed line (text not stored)") |
+
+Use `hashed` if the server should hold no copy of your document's words.
+
+### Cleanup job
+
+A background job runs at startup and then every hour. It deletes expired signed copies.
+
+---
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    U(["Browser"]) --> W["<b>Web</b><br/>Next.js 14<br/>:3000"]
+    U(["Browser"]) --> W["<b>Web</b><br/>Next.js<br/>:3000"]
     W -->|REST| A["<b>API</b><br/>FastAPI<br/>:8000"]
-    A --> D[("<b>PostgreSQL</b><br/>documents, requests,<br/>audit events, signatures")]
-    A --> R[("<b>Redis</b><br/>OTP hashes, attempts,<br/>rate limits")]
+    A --> D[("<b>PostgreSQL</b><br/>hashes, snapshots,<br/>audit trail,<br/>7-day signed copies")]
+    A --> R[("<b>Redis</b><br/>codes and<br/>rate limits")]
     A --> M["<b>Mailpit</b><br/>local inbox<br/>:8025"]
     A --> K[/"Ed25519 key<br/>(Docker volume)"/]
 ```
-
-Four containers plus a key volume, started with one command. PDFs and images are stored in PostgreSQL, so there is no file storage service to set up.
-
-### Tech stack
 
 | Layer | Tools |
 |---|---|
 | Backend | Python, FastAPI, SQLAlchemy 2, Pydantic |
 | Documents | pypdf, reportlab (QR page), Pillow (images) |
-| Crypto | `hashlib` SHA-256, `cryptography` Ed25519, HMAC |
+| Security | SHA-256, Ed25519 (`cryptography`), HMAC |
 | Data | PostgreSQL 16, Redis 7 |
-| Frontend | Next.js 14, React 18, TypeScript, Tailwind CSS, `signature_pad` |
-| Dev and test | Docker Compose, Mailpit, pytest, httpx |
+| Frontend | Next.js 14, React 18, TypeScript, Tailwind CSS |
+| Dev and test | Docker Compose, Mailpit, pytest |
 
 ---
 
@@ -207,9 +315,9 @@ docker compose up --build
 |---|---|
 | Web app | http://localhost:3000 |
 | API docs (Swagger) | http://localhost:8000/docs |
-| Mailpit (OTP emails) | http://localhost:8025 |
+| Mailpit (code emails) | http://localhost:8025 |
 
-Run the backend tests:
+Run the tests:
 
 ```bash
 docker compose run --rm api pytest -v
@@ -220,46 +328,50 @@ docker compose run --rm api pytest -v
 
 <br>
 
-The QR encodes `FRONTEND_URL`, which defaults to `http://localhost:3000` and only works on your own computer. To scan from a phone on the same Wi-Fi, set it to your computer's LAN address in `.env`:
+The QR contains `FRONTEND_URL`, which is `http://localhost:3000` by default and works only on your own computer. To scan from a phone on the same Wi-Fi, put your computer's address in `.env`:
 
 ```env
 FRONTEND_URL=http://192.168.1.20:3000
 NEXT_PUBLIC_API_URL=http://192.168.1.20:8000/api
 ```
 
-Then run `docker compose up --build` again. Documents signed before the change keep the old address in their QR.
+Then run `docker compose up --build` again. The address is written into each QR at signing time, so set it before you sign.
 
 </details>
 
 <details>
-<summary><b>Configuration switches</b></summary>
+<summary><b>Settings</b></summary>
 
 <br>
 
-| Variable | Values | Effect |
+| Variable | Values | What it does |
 |---|---|---|
 | `EMAIL_BACKEND` | `smtp` (default), `console` | `smtp` sends to Mailpit. `console` prints the code in the API logs. |
-| `OTP_STORE` | `redis` (default), `memory` | Where OTP hashes live. |
-| `SESSION_SECRET` | any string | Signs OTP hashes and session tokens. Change it beyond a demo. |
-| `FRONTEND_URL` | URL | Encoded into the QR code. |
+| `OTP_STORE` | `redis` (default), `memory` | Where code hashes live. |
+| `SESSION_SECRET` | any text | Protects codes and sessions. Change it outside a demo. |
+| `FRONTEND_URL` | URL | The address inside the QR code. |
+| `SIGNED_COPY_DAYS` | `7` (default), `0` or more | Days the signed file can be downloaded. `0` keeps no copy. |
+| `SNAPSHOT_TEXT` | `plain` (default), `hashed` | `hashed` keeps no text at all. |
+
+Changing `SESSION_SECRET` later makes old `hashed` snapshots stop matching, so keep it stable.
 
 </details>
 
 ---
 
-## Security design
+## Security
 
-| Concern | How it is handled |
+| Risk | How it is handled |
 |---|---|
-| Stolen database | Signing links are stored as SHA-256 hashes, OTPs as HMACs. Neither can be replayed. |
-| Guessing the OTP | 3 attempts, then a 15-minute lock. 5 requests per IP per route every 10 minutes. Constant-time comparison. |
-| Reusing a link | Single use, 48-hour expiry. A signed link says "Already signed". |
-| Skipping the OTP | Submit needs a 15-minute HMAC-signed session token, kept in browser memory only. |
+| Stolen database | Links and codes are stored only as hashes. Originals are deleted after signing. Signed copies are deleted after 7 days. With `SNAPSHOT_TEXT=hashed`, no document text is kept. |
+| Guessing the code | 3 attempts, then a 15-minute lock. Requests are rate limited. |
+| Reusing a link | One use only, expires after 48 hours. |
+| Skipping the code check | Signing needs a 15-minute session token that exists only after the code is verified. |
 | Editing the file | The file hash no longer matches the sealed hash. |
 | Editing the history | The audit chain breaks at the edited event. |
-| Forging a seal | Only the server holds the Ed25519 private key. |
-| Bad uploads | Type is checked on content, not extension. 10 MB limit. |
-| Errors | Domain exceptions map to clean HTTP responses. Unexpected errors return a generic message. |
+| Faking the seal | Only the server holds the private key. |
+| Bad uploads | File type is checked by content, not name. 10 MB limit. |
+| Errors | Users see a plain message, never a stack trace. A failed signing changes nothing. |
 
 ---
 
@@ -268,95 +380,45 @@ Then run `docker compose up --build` again. Documents signed before the change k
 | Method | Path | Purpose |
 |---|---|---|
 | `POST` | `/api/documents` | Upload a file and emails, get the signing link |
-| `GET` | `/api/sign/{token}` | Validate the link, return document info |
+| `GET` | `/api/sign/{token}` | Check the link, get document info |
 | `GET` | `/api/sign/{token}/pdf` | Preview the document |
 | `POST` | `/api/sign/{token}/otp/request` | Email a one-time code |
-| `POST` | `/api/sign/{token}/otp/verify` | Check the code, return a session token |
+| `POST` | `/api/sign/{token}/otp/verify` | Check the code, get a session token |
 | `POST` | `/api/sign/{token}/submit` | Submit the signature, stamp and seal |
-| `GET` | `/api/documents/{id}/audit` | Audit timeline and chain status |
-| `GET` | `/api/documents/{id}/download` | Download the signed file |
-| `POST` | `/api/verify` | Upload a file, get Valid or Tampered |
-| `GET` | `/api/check/{id}` | Public, read-only record status (what the QR opens) |
+| `GET` | `/api/documents/{id}/audit` | Audit trail, chain status, download availability |
+| `GET` | `/api/documents/{id}/download` | Download the signed file. `410` after the copy expires. |
+| `POST` | `/api/verify` | Upload a file, get Valid or Tampered, plus `diff` when the original is found |
+| `GET` | `/api/check/{id}` | Public record status (what the QR opens) |
 | `GET` | `/api/health` | Health check |
-
-Interactive docs are at `/docs` while the stack is running.
 
 ---
 
-## Object-oriented design
+## Code design
 
-The backend is layered so each class has one job and every external dependency can be swapped.
+Small layers, each with one job. Anything external (Redis, email) can be swapped.
 
 ```mermaid
-classDiagram
-    direction LR
-    class BaseRepository {
-        <<abstract>>
-        +add()
-        +get()
-        +commit()
-    }
-    BaseRepository <|-- DocumentRepository
-    BaseRepository <|-- SigningRequestRepository
-    BaseRepository <|-- AuditEventRepository
-    BaseRepository <|-- SignatureRepository
-
-    class OtpStore {
-        <<abstract>>
-        +set_code()
-        +get_code()
-        +incr_attempts()
-    }
-    OtpStore <|-- RedisOtpStore
-    OtpStore <|-- InMemoryOtpStore
-
-    class EmailSender {
-        <<abstract>>
-        +send()
-    }
-    EmailSender <|-- SmtpEmailSender
-    EmailSender <|-- ConsoleEmailSender
-
-    OtpService o-- OtpStore
-    OtpService o-- EmailSender
-    SigningService o-- OtpService
-    SigningService o-- AuditService
-    SigningService o-- PdfService
-    SigningService o-- CryptoService
-    SigningService o-- TokenService
-    SigningService o-- DocumentRepository
+flowchart LR
+    R["Routers<br/>receive requests"] --> SV["Services<br/>signing, otp, audit, pdf,<br/>images, crypto, tokens,<br/>snapshot, diff, maintenance"]
+    SV --> RP["Repositories<br/>only code that<br/>touches the database"]
+    SV --> ST["Stores and senders<br/>Redis or memory<br/>SMTP or console"]
 ```
 
-| Concept | Where it shows up |
-|---|---|
-| Abstraction | `BaseRepository`, `OtpStore`, `EmailSender` |
-| Inheritance | Four repositories, two OTP stores, two email senders |
-| Polymorphism | `OtpService` calls `sender.send()` without knowing if it is SMTP or console |
-| Encapsulation | `SigningRequest.is_expired()` and `AuditEvent.compute_hash()` live on the entities |
-| Dependency injection | Collaborators arrive through constructors, wired in `app/deps.py`. Tests inject fakes |
-| Repository pattern | Queries hidden behind repository classes |
-| Strategy pattern | Swap `OtpStore` and `EmailSender` with an environment variable |
-| Facade pattern | `SigningService` is the single entry point routers use |
-| Single responsibility | Separate services for tokens, OTP, audit, PDF, images and crypto |
-
-Layering rule: routers call `SigningService` only, services call repositories and other services, entities call nothing.
+Dependencies are passed in, not created inside, so tests use fakes and need no running services.
 
 ---
 
 ## Tests
 
-The pytest suite uses an in-memory SQLite database plus fake OTP and email classes (injected through the dependency layer), so it is fast and needs no running services. It covers:
+32 tests, all passing. They use an in-memory database, so they need no Docker.
 
-- Full flow produces a valid chain and verifies
-- Flipping one byte returns **Tampered**
-- Editing an audit row breaks the chain at that exact event
-- Three wrong OTPs lock the request
-- Expired, reused and unknown links are rejected
-- Submitting without an OTP session is rejected
-- Non-PDF, unsupported image and oversized uploads are rejected
-- Signed PDFs keep their name and pages and gain one QR page
-- Images stay images, with no QR page
-- The public check page reports an intact or altered record without leaking the signer's email
+| Area | Checked |
+|---|---|
+| **Signing** | Full flow gives a valid chain. Links expire, cannot be reused, and need a verified code. Three wrong codes lock the request. |
+| **Files** | Wrong types and oversized uploads are rejected. PDFs gain one QR page. Images stay images. |
+| **Tamper detection** | One changed byte gives Tampered. Editing an audit row breaks the chain at that event. |
+| **What changed** | Added and removed lines, changed words, removed pages, edited images, files with the hidden signature stripped. |
+| **Storage** | Original deleted after signing. Snapshot stays small. Changes still shown after the signed copy expires. `hashed` mode keeps no text. |
 
 ---
 
@@ -367,42 +429,33 @@ signsafe/
 ├── backend/
 │   ├── app/
 │   │   ├── main.py  config.py  db.py  deps.py  models.py  schemas.py  exceptions.py
-│   │   ├── repositories/    # data access
-│   │   ├── stores/          # OTP storage (Redis, in-memory)
+│   │   ├── repositories/    # database access
+│   │   ├── stores/          # code storage (Redis, in-memory)
 │   │   ├── senders/         # email (SMTP, console)
-│   │   ├── services/        # signing, otp, audit, pdf, images, crypto, tokens
+│   │   ├── services/        # signing, otp, audit, pdf, images, crypto, tokens,
+│   │   │                    # snapshot, diff, maintenance
 │   │   └── routers/         # documents, signing, verify
 │   └── tests/
 ├── frontend/
 │   └── src/
 │       ├── app/             # pages: /, /new, /sign/[token], /done/[id], /verify, /check/[id]
-│       ├── components/      # OtpInput, SignaturePad, AuditTimeline, VerifyResult, ...
-│       └── lib/             # typed API client
-├── docs/banner.svg
+│       ├── components/      # SignaturePad, AuditTimeline, VerifyResult, DiffView, ...
+│       └── lib/             # API client and types
 ├── docker-compose.yml
 └── .env.example
 ```
 
 ---
 
-## Known limits
-
-SignSafe is a learning project, so some things are left out on purpose:
-
-- **Not legally binding.** There is no certificate authority or trusted timestamp.
-- **No user accounts.** Document IDs are unguessable UUIDs, but the audit and download endpoints have no login. A real product would add owner authentication.
-- **Tables are created on startup** instead of through Alembic migrations.
-- **Metadata can be stripped.** The hidden signature lives in file metadata. Removing it changes the file's hash, so verification reports Tampered.
-- **Images are checked by exact bytes.** Apps that recompress an image or strip its metadata will make the copy show as Tampered.
-- **The QR page is visible by design**, so a signed PDF can be recognised from its last page.
 
 ## Ideas for next
 
+- Merkle tree per document, to prove a single clause without showing the rest
+- A daily published root hash, so past records cannot be quietly rewritten
 - Multiple signers in a set order
 - Click-to-place signature position
-- Sender accounts with JWT login
+- Sender accounts with login
 - Certificate of completion PDF
-- Risk scoring on each signing attempt
 
 ---
 
