@@ -1,0 +1,88 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --paper: #ffffff;
+  --surface: #ffffff;
+  --ink: #0a0a0a;
+  --muted: #6f6f6f;
+  --line: #e6e5e2;
+  --seal: #0b6e5f;
+  --seal-soft: #e2f3ef;
+  --alarm: #b42318;
+  --alarm-soft: #fdeceb;
+  /* diff colours follow GitHub's: a soft row tint, a stronger gutter, a strongest changed word */
+  --add-row: #e6ffec;
+  --add-gutter: #ccffd8;
+  --add-word: #abf2bc;
+  --add-ink: #116329;
+  --del-row: #ffebe9;
+  --del-gutter: #ffd7d5;
+  --del-word: #ff9b94;
+  --del-ink: #a0111f;
+}
+
+body {
+  font-family: Onest, sans-serif;
+  background: var(--paper);
+  color: var(--ink);
+}
+
+:focus-visible {
+  outline: 2px solid #b15f2c;
+  outline-offset: 2px;
+}
+
+@layer components {
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-full px-6 py-3 text-sm font-medium transition hover:scale-[1.03] disabled:cursor-not-allowed disabled:opacity-40;
+  }
+  .btn-primary {
+    @apply bg-ink text-paper hover:opacity-90;
+  }
+  .btn-secondary {
+    @apply border border-line bg-surface text-ink hover:border-ink;
+  }
+  .card {
+    @apply rounded-[2rem] border border-line bg-surface p-6;
+  }
+  .input {
+    @apply w-full rounded-[.875rem] border border-line bg-[#f1f0ee]/50 px-4 py-3 text-sm text-ink placeholder:text-muted;
+  }
+  .label {
+    @apply mb-1.5 block text-sm font-medium;
+  }
+}
+
+@layer components {
+  .diff-table {
+    @apply w-full table-fixed border-collapse font-mono text-[13px] leading-6;
+  }
+  .diff-table td {
+    @apply align-top;
+  }
+  .diff-num {
+    @apply w-12 select-none px-2 text-right text-xs text-muted;
+  }
+  .diff-sign {
+    @apply w-6 select-none text-center font-semibold;
+  }
+  .diff-text {
+    @apply whitespace-pre-wrap break-words pr-4;
+  }
+  .diff-add { background: var(--add-row); }
+  .diff-add .diff-num { background: var(--add-gutter); color: var(--add-ink); }
+  .diff-add .diff-sign { color: var(--add-ink); }
+  .diff-add mark { background: var(--add-word); color: inherit; border-radius: 3px; padding: 1px 0; }
+  .diff-del { background: var(--del-row); }
+  .diff-del .diff-num { background: var(--del-gutter); color: var(--del-ink); }
+  .diff-del .diff-sign { color: var(--del-ink); }
+  .diff-del mark { background: var(--del-word); color: inherit; border-radius: 3px; padding: 1px 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+  }
+}

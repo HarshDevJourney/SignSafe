@@ -1,0 +1,75 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-signsafe}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-signsafe}
+      POSTGRES_DB: ${POSTGRES_DB:-signsafe}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-signsafe}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "8025:8025" # web inbox; SMTP (1025) stays inside the Docker network
+
+  api:
+    build: ./backend
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-signsafe}:${POSTGRES_PASSWORD:-signsafe}@postgres:5432/${POSTGRES_DB:-signsafe}
+      REDIS_URL: redis://redis:6379/0
+      OTP_STORE: ${OTP_STORE:-redis}
+      EMAIL_BACKEND: ${EMAIL_BACKEND:-smtp}
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+      CORS_ORIGINS: ${FRONTEND_URL:-http://localhost:3000}
+      KEY_PATH: /data/keys/ed25519.pem
+      SESSION_SECRET: ${SESSION_SECRET:-change-me-in-dev}
+      SIGNED_COPY_DAYS: ${SIGNED_COPY_DAYS:-7}
+      SNAPSHOT_TEXT: ${SNAPSHOT_TEXT:-plain}
+      MERKLE_MIN_PAGES: ${MERKLE_MIN_PAGES:-20}
+    volumes:
+      - signing_keys:/data/keys
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  web:
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000/api}
+    ports:
+      - "3000:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  signing_keys:
